@@ -1,0 +1,105 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_BMP280.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <LittleFS.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// --- Налаштування пінів ---
+#define LDR_PIN 34
+#define ONE_WIRE_BUS 4 
+
+// --- Об'єкти датчиків ---
+Adafruit_BMP280 bmp;
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18b20(&oneWire);
+
+// --- BLE UUIDs (Можна згенерувати свої через uuidgenerator.net) ---
+#define SERVICE_UUID           "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHAR_UUID_BMP_TEMP     "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define CHAR_UUID_BMP_PRESS    "828917c1-ea55-4d4a-a66e-fd202cea0645"
+#define CHAR_UUID_LDR          "5a87b4ef-3bfa-4ae8-98e8-36c6f7cb5cb7"
+#define CHAR_UUID_DS_TEMP      "f1011571-0690-482f-8700-1c39062b1a13"
+
+BLECharacteristic *pCharBmpTemp;
+BLECharacteristic *pCharBmpPress;
+BLECharacteristic *pCharLDR;
+BLECharacteristic *pCharDsTemp;
+
+// --- Таймер ---
+hw_timer_t * timer = NULL;
+volatile bool readSensorsFlag = false;
+
+// Обробник переривання таймера (має бути максимально коротким)
+void IRAM_ATTR onTimer() {
+  readSensorsFlag = true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // 1. Ініціалізація датчиків
+  if (!bmp.begin(0x76)) { // Адреса може бути 0x77
+    Serial.println("Помилка: BMP280 не знайдено!");
+  }
+  ds18b20.begin();
+
+  // 2. Ініціалізація файлової системи LittleFS
+  if (!LittleFS.begin(true)) {
+    Serial.println("Помилка монтування LittleFS");
+    return;
+  }
+
+  // 3. Налаштування BLE Сервера
+  BLEDevice::init("ESP32_Lab5_Sensors");
+  BLEServer *pServer = BLEDevice::createServer();
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+
+  // Створення характеристик для кожного датчика
+  pCharBmpTemp = pService->createCharacteristic(CHAR_UUID_BMP_TEMP, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharBmpPress = pService->createCharacteristic(CHAR_UUID_BMP_PRESS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharLDR = pService->createCharacteristic(CHAR_UUID_LDR, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharDsTemp = pService->createCharacteristic(CHAR_UUID_DS_TEMP, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+
+  pService->start();
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pServer->getAdvertising()->start();
+  Serial.println("BLE Сервер запущено! Чекаємо підключення...");
+
+  // 4. Налаштування апаратного таймера (Таймер 0, дільник 80, рахує в мікросекундах)
+  timer = timerBegin(0, 80, true);
+  timerAttachInterrupt(timer, &onTimer, true);
+  // Спрацювання кожні 10 секунд (10 000 000 мікросекунд)
+  timerAlarmWrite(timer, 10000000, true);
+  timerAlarmEnable(timer);
+}
+
+void loop() {
+  // Якщо таймер підняв прапорець, виконуємо основну логіку
+  if (readSensorsFlag) {
+    readSensorsFlag = false; // Скидаємо прапорець
+
+    // --- ЗЧИТУВАННЯ ДАНИХ ---
+    float bmpT = bmp.readTemperature();
+    float bmpP = bmp.readPressure() / 100.0F; // Переводимо в гектопаскалі (hPa)
+    int ldrVal = analogRead(LDR_PIN);
+    
+    ds18b20.requestTemperatures();
+    float dsT = ds18b20.getTempCByIndex(0);
+
+    Serial.println("--- Нові дані зчитано ---");
+
+    // --- ЗАПИС У ФАЙЛ ---
+    File fileWrite = LittleFS.open("/sensor_data.txt", FILE_WRITE);
+    if (fileWrite) {
+      // Записуємо у форматі CSV: BMP_Temp, BMP_Press, LDR, DS_Temp
+      fileWrite.printf("%.2f,%.2f,%d,%.2f\n", bmpT, bmpP, ldrVal, dsT);
+      fileWrite.close();
+    } else {
+      Serial.println("Помилка запису у файл");
+    }
